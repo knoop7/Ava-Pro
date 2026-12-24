@@ -310,6 +310,29 @@ class VoiceSatelliteAudioInput(
         get() = _wakePreRollCapturing.get()
         set(value) = _wakePreRollCapturing.set(value)
 
+    private val wakeWordAudioBuffer = WakeWordAudioBuffer()
+
+    /**
+     * Home Assistant subscribed with wake word audio (next-generation voice verifies
+     * the wake word with a larger model). While set, the last
+     * [WakeWordAudioBuffer.DEFAULT_DURATION_MS] of the uplink signal is kept, and each
+     * wake carries it in [AudioResult.WakeDetected.wakeWordAudio].
+     */
+    @Volatile
+    var wakeWordAudioEnabled: Boolean = false
+        set(value) {
+            field = value
+            if (!value) wakeWordAudioBuffer.clear()
+        }
+
+    /**
+     * Until then the mic loop keeps emitting frames after a wake that carried wake word
+     * audio, so nothing is lost between the snapshot and the moment the satellite starts
+     * its own pre-roll capture. Elapsed-realtime ms; 0 = no hold.
+     */
+    @Volatile
+    private var wakeWordAudioHoldUntilMs = 0L
+
     private val _stopWordDetectionEnabled = AtomicBoolean(false)
     fun setStopWordDetectionEnabled(enabled: Boolean) {
         _stopWordDetectionEnabled.set(enabled)
@@ -1143,13 +1166,25 @@ class VoiceSatelliteAudioInput(
     }
 
     sealed class AudioResult {
-        data class Audio(val audio: ByteString) : AudioResult()
+        data class Audio(
+            val audio: ByteString,
+            /**
+             * Emitted only because of the hold after a wake with wake word audio: the
+             * satellite had not asked for the stream yet. Drop it unless it has since.
+             */
+            val wakeWordAudioHold: Boolean = false,
+        ) : AudioResult()
         data class WakeDetected(
             val wakeWord: String,
             val wakeWordId: String = "",
             val confidence: Float = 1f,
             /** Classifier input behind the fire, for on-device verifier learning. */
             val verifierWindow: FloatArray? = null,
+            /**
+             * The uplink signal up to and including the detection frame, while Home
+             * Assistant asks for wake word audio; otherwise null.
+             */
+            val wakeWordAudio: ByteString? = null,
         ) : AudioResult()
         data class StopDetected(val stopWord: String) : AudioResult()
         /** Near-end speech during playback or processing. [leadIn] is the recent cancelled uplink. */
@@ -1162,6 +1197,13 @@ class VoiceSatelliteAudioInput(
 
         /** Covers a full wake phrase, so the chorus peak spans the whole utterance. */
         private const val WAKE_PEAK_WINDOW_MS = 1_200L
+
+        /**
+         * How long the mic loop keeps emitting after a wake with wake word audio while
+         * the satellite runs its gates (sample verify, voiceprint, chorus arbitration).
+         * Once it starts its pre-roll capture, that flag keeps the frames coming.
+         */
+        private const val WAKE_WORD_AUDIO_HOLD_MS = 3_000L
 
         /**
          * Wake suppression while the echo canceller is genuinely unconverged,
@@ -2163,6 +2205,8 @@ class VoiceSatelliteAudioInput(
          */
         @RequiresPermission(Manifest.permission.RECORD_AUDIO)
         suspend fun open(out: FlowCollector<AudioResult>): Boolean {
+            // A new capture (start, unmute, profile change) never joins older audio.
+            wakeWordAudioBuffer.clear()
             if (usesVsWakeWordEngine) {
                 captureConfig = vsWakeWordCaptureConfig(config, audioProfile)
                 profileCandidates = vsWakeWordCaptureProfileCandidates(audioProfile)
@@ -2336,6 +2380,7 @@ class VoiceSatelliteAudioInput(
         /** Mirrors the unconditional acquire in [open]; safe to call after a failed open. */
         fun close() {
             currentWakeWordDetector = null
+            wakeWordAudioBuffer.clear()
             // Hardware-AEC profile holds the bus for the stop DSP reference too.
             if (PlaybackReferenceBus.release()) {
                 ModPlaybackReference.onBusActiveChanged(appContext, false)
@@ -2385,14 +2430,31 @@ class VoiceSatelliteAudioInput(
             val metrics = measure(frame, detectionAudio)
             rememberSpeechInsert(frame)
 
-            if ((isStreaming || wakePreRollCapturing) && frame.streamAudio.remaining() > 0) {
+            val consumerWantsStream = isStreaming || wakePreRollCapturing
+            val holdUntil = wakeWordAudioHoldUntilMs
+            val wakeWordAudioHold = !consumerWantsStream && holdUntil != 0L &&
+                android.os.SystemClock.elapsedRealtime() < holdUntil
+            val keepWakeWordAudio = wakeWordAudioEnabled
+            if ((consumerWantsStream || wakeWordAudioHold || keepWakeWordAudio) &&
+                frame.streamAudio.remaining() > 0
+            ) {
                 val streamGain = config.micGainLinear * _microphoneVolume.value
                 val streamOut = if (streamGain != 1.0f) {
                     applyGain(frame.streamAudio, streamGain)
                 } else {
                     frame.streamAudio
                 }
-                out.emit(AudioResult.Audio(ByteString.copyFrom(streamOut.asReadOnlyBuffer())))
+                // Same bytes as the uplink, so the wake word audio and the stream
+                // that follows it join without a gap.
+                if (keepWakeWordAudio) wakeWordAudioBuffer.append(streamOut)
+                if (consumerWantsStream || wakeWordAudioHold) {
+                    out.emit(
+                        AudioResult.Audio(
+                            ByteString.copyFrom(streamOut.asReadOnlyBuffer()),
+                            wakeWordAudioHold = wakeWordAudioHold,
+                        ),
+                    )
+                }
             }
 
             // Manual voiceprint enrollment suspends detection: mic + level + voiceprint
@@ -2415,6 +2477,8 @@ class VoiceSatelliteAudioInput(
          */
         private suspend fun recoverDeadMicrophone() {
             val mic = microphoneInput ?: return
+            // Audio before the outage must not join audio after it in a wake clip.
+            wakeWordAudioBuffer.clear()
             kotlinx.coroutines.delay(micDeadRetryDelayMs)
             if (!mic.restart()) {
                 Log.e(TAG, "microphone recreate failed: ${mic.lastError}")
@@ -3194,12 +3258,22 @@ class VoiceSatelliteAudioInput(
                 // Last-wake Voice Stats is recorded only after gates pass.
                 markWakeSample(wakeWordEngine)
                 dispatchClaimed = true
+                // The buffer already holds this frame (written in step() before
+                // detection), so the next emitted frame continues it exactly.
+                val wakeWordAudio = if (wakeWordAudioEnabled) {
+                    wakeWordAudioBuffer.snapshot().takeUnless { it.isEmpty }
+                } else null
+                if (wakeWordAudio != null) {
+                    wakeWordAudioHoldUntilMs =
+                        android.os.SystemClock.elapsedRealtime() + WAKE_WORD_AUDIO_HOLD_MS
+                }
                 out.emit(
                     AudioResult.WakeDetected(
                         wakeWord = detection.wakeWordPhrase,
                         wakeWordId = detection.wakeWordId,
                         confidence = detection.confidence,
                         verifierWindow = detection.verifierWindow,
+                        wakeWordAudio = wakeWordAudio,
                     ),
                 )
             }

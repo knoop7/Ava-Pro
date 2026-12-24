@@ -86,6 +86,15 @@ class WakeLearner(
         }
     }
 
+    /**
+     * Home Assistant's larger wake word model (next-generation voice) rejected the wake:
+     * a cleaner negative than a blank transcript. Its acceptance is not used, because HA
+     * also accepts when its verifier times out or is unavailable.
+     */
+    fun onRemoteWakeRejected() {
+        label(WakeLearningLabel.NEGATIVE, reason = "ha_wake_word_rejected")
+    }
+
     /** "Stop" while the device is still listening and nothing has been transcribed. */
     fun onStopWordWhileListening() {
         label(WakeLearningLabel.NEGATIVE, reason = "stop_word")

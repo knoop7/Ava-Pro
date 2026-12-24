@@ -76,6 +76,7 @@ import com.example.esphomeproto.api.VoiceAssistantTimerEventResponse
 import com.example.esphomeproto.api.VoiceAssistantAudio
 import com.example.esphomeproto.api.VoiceAssistantResponse
 import com.example.esphomeproto.api.SubscribeVoiceAssistantRequest
+import com.example.esphomeproto.api.VoiceAssistantSubscribeFlag
 import com.example.esphomeproto.api.SubscribeBluetoothLEAdvertisementsRequest
 import com.example.esphomeproto.api.UnsubscribeBluetoothLEAdvertisementsRequest
 import com.example.esphomeproto.api.SubscribeBluetoothConnectionsFreeRequest
@@ -354,6 +355,17 @@ class VoiceSatellite(
     private var pendingMicAudioBytes = 0
 
     /**
+     * The current run streams wake word audio: its stream opens with exactly
+     * `wake_word_audio_bytes`, so the pre-roll that follows keeps its full length.
+     * Guarded by [pendingMicAudioLock]; reset with the pending queue.
+     */
+    private var runStreamsWakeWordAudio = false
+
+    /** Wake word audio chunks (and their bytes) still at the head of [pendingMicAudioBuffer]. */
+    private var pendingWakeWordAudioChunks = 0
+    private var pendingWakeWordAudioBytes = 0
+
+    /**
      * Mic frames captured while the wake earcon holds the uplink closed, plus a local
      * speech-onset gate over them. On uplink open the buffer is flushed to HA only when
      * the gate latched real speech — a silent wake sends nothing, so HA's VAD starts
@@ -363,6 +375,15 @@ class VoiceSatellite(
     private val wakePreRollBuffer = WakePreRollBuffer()
     private var wakePreRollSupportsSpeechRescue = false
     private var wakePreRollStartedAtMs = 0L
+
+    /** Wake word audio parked for the start request; guarded by [wakePreRollLock]. */
+    private var parkedWakeWordAudio: WakeWordAudioRequest? = null
+
+    /**
+     * This run sent wake word audio, so Home Assistant answers with WAKE_WORD_END or
+     * WAKE_WORD_REJECTED. Main-scope only.
+     */
+    private var runAwaitsWakeWordVerdict = false
     /** Bundled VAD, loaded once; shared by pre-roll rescue and the wake-cue scan. */
     private val wakePreRollVad by lazy {
         com.example.ava.microwakeword.WakePreRollSpeechDetector.Loader(context.assets)
@@ -2186,6 +2207,8 @@ class VoiceSatellite(
         resetPendingMicAudio()
         stopWakePreRoll()
         audioInput.isStreaming = false
+        audioInput.wakeWordAudioEnabled = false
+        runAwaitsWakeWordVerdict = false
         setTimerRinging(false)
         player.ttsPlayer.stop()
         
@@ -2251,7 +2274,10 @@ class VoiceSatellite(
             VoiceAssistantFeature.API_AUDIO.flag or
             VoiceAssistantFeature.TIMERS.flag or
             VoiceAssistantFeature.ANNOUNCE.flag or
-            VoiceAssistantFeature.START_CONVERSATION.flag
+            VoiceAssistantFeature.START_CONVERSATION.flag or
+            // Home Assistant asks for the audio only when it can verify every active
+            // wake word, so offering it changes nothing for other setups.
+            VoiceAssistantFeature.WAKE_WORD_AUDIO.flag
         if (playerSettingsStore.getCached().enableStreamingTtsSubtitles) {
             flags = flags or VoiceAssistantFeature.SPEAKER.flag
         }
@@ -2326,6 +2352,8 @@ class VoiceSatellite(
             is SubscribeVoiceAssistantRequest -> {
                 isVoiceAssistantSubscribed = message.subscribe
                 haVoiceAssistantSubscribeFlags = message.flags
+                audioInput.wakeWordAudioEnabled = message.subscribe && (message.flags and
+                    VoiceAssistantSubscribeFlag.VOICE_ASSISTANT_SUBSCRIBE_WAKE_WORD_AUDIO_VALUE) != 0
                 Log.d(
                     TAG,
                     "SubscribeVoiceAssistantRequest: subscribe=${message.subscribe}, flags=${message.flags}",
@@ -4126,6 +4154,27 @@ class VoiceSatellite(
                         flushFabInjectQueue()
                     }
                 }
+            VoiceAssistantEvent.VOICE_ASSISTANT_WAKE_WORD_END -> {
+                // Not proof of a verification: HA also accepts when its verifier
+                // times out or is unavailable, so the learner waits for STT as usual.
+                if (runAwaitsWakeWordVerdict) {
+                    runAwaitsWakeWordVerdict = false
+                    Log.i(TAG, "HA accepted the wake word")
+                }
+            }
+            VoiceAssistantEvent.VOICE_ASSISTANT_WAKE_WORD_REJECTED -> {
+                // Only the run that sent wake word audio can be rejected; a late
+                // event from an interrupted run must not close the current uplink.
+                if (!runAwaitsWakeWordVerdict || stateMachine.isDroppingOldReply()) return
+                runAwaitsWakeWordVerdict = false
+                Log.i(TAG, "HA rejected the wake word, ending the turn")
+                wakeLearner.onRemoteWakeRejected()
+                // HA ends the run itself (RUN_END follows). Stop sending now, as
+                // ESPHome firmware does, so nothing more of the room reaches HA.
+                closePendingMicAudio()
+                audioInput.isStreaming = false
+                stopWakePreRoll()
+            }
             VoiceAssistantEvent.VOICE_ASSISTANT_STT_VAD_START -> {
                 audioInput.beginUserSpeechMicPeakTracking()
                 // HA heard speech; a later blank transcript is not a false wake.
@@ -4208,6 +4257,7 @@ class VoiceSatellite(
             VoiceAssistantEvent.VOICE_ASSISTANT_RUN_END,
             VoiceAssistantEvent.VOICE_ASSISTANT_ERROR -> {
                 if (stateMachine.isDroppingOldReply()) return
+                runAwaitsWakeWordVerdict = false
                 closePendingMicAudio()
                 if (voiceEvent.eventType == VoiceAssistantEvent.VOICE_ASSISTANT_RUN_END) {
                     // A run that ended without STT_END never produced a verdict.
@@ -4239,6 +4289,13 @@ class VoiceSatellite(
     private suspend fun handleAudioResult(audioResult: VoiceSatelliteAudioInput.AudioResult) {
         when (audioResult) {
             is VoiceSatelliteAudioInput.AudioResult.Audio -> {
+                if (audioResult.wakeWordAudioHold &&
+                    !audioInput.isStreaming &&
+                    !audioInput.wakePreRollCapturing
+                ) {
+                    // Kept flowing only in case this wake opens a run; it did not.
+                    return
+                }
                 if (audioInput.isStreaming) {
                     // Order is kept without a mutex: flushPendingMicAudio only sets
                     // pipelineAcceptingAudio once the queue is empty, inside this same
@@ -4287,6 +4344,7 @@ class VoiceSatellite(
                     audioResult.wakeWordId,
                     audioResult.confidence,
                     verifierWindow = audioResult.verifierWindow,
+                    wakeWordAudio = audioResult.wakeWordAudio,
                 )
 
             is VoiceSatelliteAudioInput.AudioResult.StopDetected ->
@@ -4316,7 +4374,10 @@ class VoiceSatellite(
         verifierWindow: FloatArray? = null,
         /** Quick Wake button: tactile trigger, so no earcon — uplink opens at once. */
         silentWake: Boolean = false,
+        /** Audio up to the detection, when Home Assistant asked for wake word audio. */
+        wakeWordAudio: com.google.protobuf.ByteString? = null,
     ) {
+        val wakeHandledAtMs = android.os.SystemClock.elapsedRealtime()
         if (com.example.ava.voice.AvaVoiceMicrophoneGuard.isHeld()) {
             Log.d(TAG, "wake ignored: voice message holds microphone")
             return
@@ -4392,6 +4453,25 @@ class VoiceSatellite(
         // the session outcome below decides whether it was genuine.
         if (!syntheticWake && !searchListen) {
             wakeLearner.onWakeAccepted(audioInput.wakeWordEngine, wakeWordId, verifierWindow)
+        }
+        // Only a pre-roll started by this wake continues the wake word audio exactly;
+        // an older capture would repeat audio HA already has.
+        synchronized(wakePreRollLock) {
+            parkedWakeWordAudio = if (
+                wakeWordAudio != null && startedPreRollHere && !syntheticWake && !searchListen
+            ) {
+                WakeWordAudioRequest(
+                    wakeWordId = wakeWordId,
+                    audio = wakeWordAudio,
+                    probability = wakeConfidence,
+                    probabilityCutoff = audioInput.availableWakeWords
+                        .firstOrNull { it.id == wakeWordId }
+                        ?.wakeWord?.micro?.probability_cutoff ?: 0f,
+                    // From the wake, not from here: the pre-roll has been growing
+                    // since then and must still be whole when the uplink opens.
+                    parkedAtMs = wakeHandledAtMs,
+                )
+            } else null
         }
 
         if (!searchListen) {
@@ -5080,7 +5160,30 @@ class VoiceSatellite(
         if (!isContinueConversation) {
             haConversationId = ""
         }
-        sendVoiceAssistantStartRequest(wakeWordPhrase, useConversationId = isContinueConversation)
+        val wakeWordAudio = takeParkedWakeWordAudio()?.takeIf {
+            !isContinueConversation && !silent && !searchListenOnly &&
+                audioInput.wakeWordAudioEnabled && audioInput.wakePreRollCapturing
+        }
+        runAwaitsWakeWordVerdict = wakeWordAudio != null
+        sendVoiceAssistantStartRequest(
+            wakeWordPhrase,
+            useConversationId = isContinueConversation,
+            wakeWordAudio = wakeWordAudio,
+        )
+        if (wakeWordAudio != null) {
+            // Queue it now so RUN_START flushes it at once: HA gives its verifier
+            // only 2 s from the start of the run, and the earcon still holds the
+            // uplink for the live audio. The pre-roll is spliced in behind it.
+            synchronized(pendingMicAudioLock) {
+                runStreamsWakeWordAudio = true
+                for (chunk in wakeWordAudioChunks(wakeWordAudio.audio)) {
+                    pendingMicAudioBuffer.addLast(chunk)
+                    pendingMicAudioBytes += chunk.size()
+                    pendingWakeWordAudioChunks++
+                    pendingWakeWordAudioBytes += chunk.size()
+                }
+            }
+        }
         audioInput.isStreaming = isContinueConversation
         if (isContinueConversation) {
             // No earcon hold: the mic is live from the first frame.
@@ -5239,8 +5342,8 @@ class VoiceSatellite(
                     null
                 }
             } else null
-            val replay = snapshot.replay(speechStart)
-            if (replay.isNotEmpty()) {
+            val speech = snapshot.replay(speechStart)
+            if (speech.isNotEmpty()) {
                 // Speech over the earcon is speech evidence for the learner even if HA
                 // later fails to transcribe it.
                 synchronized(wakePreRollLock) { wakeSessionSpeechEvidence.note() }
@@ -5252,15 +5355,28 @@ class VoiceSatellite(
                     micAudioDeliveryGate.finishPreRoll(generation)
                     return@launch
                 }
-                for (frame in coalescePreRollFrames(replay).asReversed()) {
-                    pendingMicAudioBuffer.addFirst(frame)
-                    pendingMicAudioBytes += frame.size()
+                if (runStreamsWakeWordAudio) {
+                    // HA cuts the wake word at `wake_word_audio_bytes` and counts the
+                    // command from there, so the pre-roll keeps its full length: the
+                    // part before the speech onset (the earcon) goes out as silence.
+                    // It goes right behind any wake word audio still queued.
+                    var at = pendingWakeWordAudioChunks
+                    for (frame in coalescePreRollFrames(preRollWithSilence(snapshot.bytes, speech))) {
+                        pendingMicAudioBuffer.add(at++, frame)
+                        pendingMicAudioBytes += frame.size()
+                    }
+                } else {
+                    for (frame in coalescePreRollFrames(speech).asReversed()) {
+                        pendingMicAudioBuffer.addFirst(frame)
+                        pendingMicAudioBytes += frame.size()
+                    }
                 }
                 micAudioDeliveryGate.finishPreRoll(generation)
                 micAudioDeliveryGate.canFlush
             }
-            val preRollMs = replay.sumOf { it.size() } / WAKE_PRE_ROLL_BYTES_PER_MS
+            val preRollMs = speech.sumOf { it.size() } / WAKE_PRE_ROLL_BYTES_PER_MS
             Log.d(TAG, "wake uplink open ($reason): preRollMs=$preRollMs " +
+                "wakeWordAudio=$runStreamsWakeWordAudio " +
                 "speechRescue=${speechStart != null} " +
                 "rescueMs=${(System.nanoTime() - rescueStartedNs) / 1_000_000} flushNow=$flushNow")
             if (flushNow) flushPendingMicAudio()
@@ -5305,7 +5421,8 @@ class VoiceSatellite(
                             if (generation != micAudioDeliveryGate.generation || _state.value != Listening) {
                                 return@withContext null
                             }
-                            pendingMicAudioBytes
+                            // Live audio only: queued wake word audio is not the tail.
+                            pendingMicAudioBytes - pendingWakeWordAudioBytes
                         }
                         if (available >= wantedBytes) break
                         delay(10)
@@ -5314,9 +5431,9 @@ class VoiceSatellite(
                         if (generation != micAudioDeliveryGate.generation || _state.value != Listening) {
                             return@withContext null
                         }
-                        val out = ByteArray(minOf(wantedBytes, pendingMicAudioBytes))
+                        val out = ByteArray(minOf(wantedBytes, pendingMicAudioBytes - pendingWakeWordAudioBytes))
                         var offset = 0
-                        for (frame in pendingMicAudioBuffer) {
+                        for (frame in pendingMicAudioBuffer.drop(pendingWakeWordAudioChunks)) {
                             val count = minOf(frame.size(), out.size - offset)
                             if (count == 0) break
                             frame.copyTo(out, 0, offset, count)
@@ -5374,7 +5491,17 @@ class VoiceSatellite(
     /** Abort capture and discard the buffer (wake rejected / session torn down). */
     private fun stopWakePreRoll() {
         audioInput.wakePreRollCapturing = false
-        synchronized(wakePreRollLock) { clearWakePreRollLocked() }
+        synchronized(wakePreRollLock) {
+            clearWakePreRollLocked()
+            parkedWakeWordAudio = null
+        }
+    }
+
+    /** The parked wake word audio, once, if it still joins the running pre-roll. */
+    private fun takeParkedWakeWordAudio(): WakeWordAudioRequest? = synchronized(wakePreRollLock) {
+        val parked = parkedWakeWordAudio
+        parkedWakeWordAudio = null
+        parked?.takeIf { it.isFresh(android.os.SystemClock.elapsedRealtime()) }
     }
 
     private var haConversationId: String = ""
@@ -5570,6 +5697,7 @@ class VoiceSatellite(
     private suspend fun sendVoiceAssistantStartRequest(
         wakeWordPhrase: String = "",
         useConversationId: Boolean = false,
+        wakeWordAudio: WakeWordAudioRequest? = null,
     ) {
         if (!voiceChannelEnabled) {
             return
@@ -5581,6 +5709,14 @@ class VoiceSatellite(
                 this.wakeWordPhrase = wakeWordPhrase
                 if (useConversationId && haConversationId.isNotBlank()) {
                     conversationId = haConversationId
+                }
+                if (wakeWordAudio != null) {
+                    // The stream starts with this many bytes of wake word audio.
+                    // Ava streams one channel, so wake_word_audio_bytes2 stays 0.
+                    wakeWordId = wakeWordAudio.wakeWordId
+                    wakeWordAudioBytes = wakeWordAudio.audio.size()
+                    wakeWordProbability = wakeWordAudio.probability
+                    wakeWordProbabilityCutoff = wakeWordAudio.probabilityCutoff
                 }
             })
     }
@@ -6371,8 +6507,11 @@ class VoiceSatellite(
         // Byte-based cap: a cold HA pipeline can hold RUN_START for seconds while the
         // queue absorbs pre-roll plus live frames; a small chunk-count cap silently
         // dropped the head of the utterance in exactly that window.
-        while (pendingMicAudioBytes > MAX_PENDING_MIC_AUDIO_BYTES && pendingMicAudioBuffer.size > 1) {
-            pendingMicAudioBytes -= pendingMicAudioBuffer.removeFirst().size()
+        while (pendingMicAudioBytes > MAX_PENDING_MIC_AUDIO_BYTES &&
+            pendingMicAudioBuffer.size > pendingWakeWordAudioChunks + 1
+        ) {
+            // Never the wake word audio: HA was told its exact length.
+            pendingMicAudioBytes -= pendingMicAudioBuffer.removeAt(pendingWakeWordAudioChunks).size()
         }
     }
 
@@ -6388,6 +6527,10 @@ class VoiceSatellite(
                 } else {
                     val next = pendingMicAudioBuffer.removeFirst()
                     pendingMicAudioBytes -= next.size()
+                    if (pendingWakeWordAudioChunks > 0) {
+                        pendingWakeWordAudioChunks--
+                        pendingWakeWordAudioBytes -= next.size()
+                    }
                     next
                 }
             }
@@ -6407,6 +6550,9 @@ class VoiceSatellite(
             micAudioDeliveryGate.reset()
             pendingMicAudioBuffer.clear()
             pendingMicAudioBytes = 0
+            runStreamsWakeWordAudio = false
+            pendingWakeWordAudioChunks = 0
+            pendingWakeWordAudioBytes = 0
         }
     }
 
@@ -6416,6 +6562,9 @@ class VoiceSatellite(
             micAudioDeliveryGate.close()
             pendingMicAudioBuffer.clear()
             pendingMicAudioBytes = 0
+            runStreamsWakeWordAudio = false
+            pendingWakeWordAudioChunks = 0
+            pendingWakeWordAudioBytes = 0
         }
     }
 }
