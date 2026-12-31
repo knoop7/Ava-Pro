@@ -4,6 +4,7 @@ import android.util.Log
 import com.google.protobuf.MessageLite
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import java.io.IOException
 import java.net.*
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -100,7 +101,16 @@ class Server(
             // Finish Noise before ClientAttached. onConnected() sends API
             // messages (voice config, BLE proxy); those must not go out as
             // plaintext 0x00 frames while HA is still in HELLO/HANDSHAKE.
-            client.completeHandshake()
+            // A client that fails the handshake (no key, wrong key, or a bare port
+            // probe) must only lose its own connection. Letting the exception out
+            // of this flow cancels acceptClients() through flatMapMerge, and the
+            // server stops listening until the voice service is restarted.
+            try {
+                client.completeHandshake()
+            } catch (e: IOException) {
+                Log.w(TAG, "Client rejected during handshake (session=$sessionId): ${e.message}")
+                return@flow
+            }
             Log.i(
                 TAG,
                 "Client attached (session=$sessionId, peer=${client.getRemoteAddress()}" +
