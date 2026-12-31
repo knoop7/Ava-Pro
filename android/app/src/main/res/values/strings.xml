@@ -2116,6 +2116,8 @@
     <string name="settings_proximity_wake_screen_desc">Wake screen when object is near</string>
     <string name="settings_proximity_threshold">Trigger Threshold</string>
     <string name="settings_proximity_threshold_desc">Wake screen when closer than this</string>
+    <string name="settings_proximity_near_threshold">Near threshold</string>
+    <string name="settings_proximity_near_threshold_desc">0 = standard. For sensors that report a raw value: near when the reading is above this number</string>
     <string name="settings_proximity_away_delay">Away Delay</string>
     <string name="settings_proximity_away_delay_desc">Seconds before marking as away</string>
     <string name="settings_proximity_hass_update_interval">Send Interval</string>

@@ -2023,6 +2023,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         experimentalSettingsStore.setProximityAwayDelay(delay)
     }
     
+    suspend fun saveProximityNearThreshold(threshold: Int) {
+        experimentalSettingsStore.setProximityNearThreshold(threshold)
+    }
+
     suspend fun saveProximityAutoUnlock(enabled: Boolean) {
         experimentalSettingsStore.setProximityAutoUnlock(enabled)
     }

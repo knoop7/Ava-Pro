@@ -11,6 +11,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 
+/**
+ * Some panels report a raw, noisy reflectance value that rises as something gets closer,
+ * instead of an Android-style distance. A threshold above 0 selects that reading.
+ */
+fun isProximityNear(value: Float, maxRange: Float, nearThreshold: Int): Boolean =
+    if (nearThreshold > 0) value > nearThreshold else value < maxRange
+
 class EnvironmentSensorManager(context: Context) : SensorEventListener {
     
     private var isTouching = false
