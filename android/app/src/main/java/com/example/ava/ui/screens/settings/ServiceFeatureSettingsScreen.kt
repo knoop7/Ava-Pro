@@ -70,6 +70,7 @@ import com.example.ava.ui.screens.home.distinctPackagesForPicker
 import com.example.ava.ui.screens.home.filterMinimalLauncherApps
 import com.example.ava.ui.screens.settings.components.AutoResizeText
 import com.example.ava.ui.screens.settings.components.CollapsibleDescriptionText
+import com.example.ava.ui.screens.settings.components.IntSetting
 import com.example.ava.ui.screens.settings.components.SettingSliderLabelRow
 import com.example.ava.ui.screens.settings.components.SettingsHelpBodyText
 import com.example.ava.ui.screens.settings.components.UsageGuideDialog
@@ -1470,6 +1471,21 @@ private fun ProximitySettingsContent(
                             },
                         )
                     }
+
+                    SettingsDivider()
+                    IntSetting(
+                        name = stringResource(R.string.settings_proximity_near_threshold),
+                        description = stringResource(R.string.settings_proximity_near_threshold_desc),
+                        value = experimentalState?.proximityNearThreshold ?: 0,
+                        validation = {
+                            if (it == null || it !in 0..65535) "0 - 65535" else null
+                        },
+                        onConfirmRequest = {
+                            if (it != null) {
+                                coroutineScope.launch { viewModel.saveProximityNearThreshold(it) }
+                            }
+                        },
+                    )
 
                     val proximityWakeEnabled = experimentalState?.proximityWakeScreen != false
                     if (proximityWakeEnabled) {

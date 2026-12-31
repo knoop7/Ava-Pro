@@ -75,6 +75,8 @@ data class ExperimentalSettings(
     val proximityWakeScreen: Boolean = true,  
     val proximityAwayDelay: Int = 30,  
     val proximityAutoUnlock: Boolean = false,
+    /** 0 = standard (near below the sensor's maximum range). Above 0 = near when the reading is higher. */
+    val proximityNearThreshold: Int = 0,
     
     val screenPowerControlHaDisplayEnabled: Boolean = true,
     val screenBrightnessEnabled: Boolean = false,
@@ -422,6 +424,10 @@ class ExperimentalSettingsStore(context: Context) : SettingsStoreImpl<Experiment
         update { it.copy(proximityAwayDelay = delay.coerceIn(10, 120)) }
     }
     
+    suspend fun setProximityNearThreshold(threshold: Int) {
+        update { it.copy(proximityNearThreshold = threshold.coerceIn(0, 65535)) }
+    }
+
     suspend fun setProximityAutoUnlock(enabled: Boolean) {
         update { it.copy(proximityAutoUnlock = enabled) }
     }

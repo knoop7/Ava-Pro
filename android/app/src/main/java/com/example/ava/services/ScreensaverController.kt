@@ -1056,7 +1056,9 @@ object ScreensaverController {
         if (!currentSettings.motionOnEnabled) return
         if (shouldSoftPauseScreensaverDisplay()) return
         val sensorMax = sensorManager?.proximityMaxRange ?: return
-        val isNear = distance < sensorMax
+        val threshold = com.example.ava.settings.ExperimentalSettingsStore(requireContext())
+            .getCached().proximityNearThreshold
+        val isNear = com.example.ava.sensor.isProximityNear(distance, sensorMax, threshold)
         if (isNear) {
             ScreenControlUtils.setScreenOn(requireContext(), true)
             onUserInteraction()

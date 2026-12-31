@@ -150,7 +150,11 @@ class VoiceSatelliteScreen(
                     }
                 }
                 
-                val isNear = distance < sensorManager.proximityMaxRange
+                val isNear = com.example.ava.sensor.isProximityNear(
+                    distance,
+                    sensorManager.proximityMaxRange,
+                    currentSettings.proximityNearThreshold,
+                )
                 // Raw near/far feeds fusion directly; the engine applies its own leave decay.
                 PresenceFusionEngine.report(PresenceFusionEngine.Source.PROXIMITY, isNear)
                 
